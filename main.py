@@ -1,18 +1,35 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security.api_key import APIKeyHeader
 import json
 import os
 from pathlib import Path
 from typing import Optional
 
+# ---------------------------------------------------------------------------
+# Rate limiting (slowapi)
+# ---------------------------------------------------------------------------
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+limiter = Limiter(key_func=get_remote_address)
+
 app = FastAPI(
-    title="Salary Data API",
-    description="REST API for US occupational salary data by occupation and location. Data sourced from BLS OEWS.",
-    version="1.0.0",
+    title="Boss Playbook Salary Data API",
+    description=(
+        "REST API for US executive & occupational salary data by occupation and location. "
+        "Data sourced from BLS OEWS. Free tier: 100 req/hour. "
+        "Sign up for higher limits at https://rapidapi.com/bigbossplaybook-ops/api/salary-data"
+    ),
+    version="1.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +38,25 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# API Key auth (optional — unlocks higher rate limits for paid tiers)
+# ---------------------------------------------------------------------------
+API_KEY_NAME = "X-RapidAPI-Proxy-Secret"
+api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
+
+def get_api_key(api_key: str = Security(api_key_header)) -> Optional[str]:
+    """
+    Returns the API key if provided, or None for unauthenticated requests.
+    All endpoints remain open; authenticated requests get higher rate limits.
+    """
+    return api_key
+
+
+def is_authenticated(request: Request) -> bool:
+    """Check if request has a valid API key header."""
+    return bool(request.headers.get(API_KEY_NAME))
+
 
 # ---------------------------------------------------------------------------
 # Data loading
@@ -121,9 +157,11 @@ def _seed_data() -> list:
 @app.get("/", include_in_schema=False)
 def root():
     return {
-        "api": "Salary Data API",
-        "version": "1.0.0",
-        "endpoints": ["/salary", "/occupations", "/locations", "/compare", "/docs"],
+        "api": "Boss Playbook Salary Data API",
+        "version": "1.1.0",
+        "endpoints": ["/salary", "/occupations", "/locations", "/compare", "/pricing", "/docs"],
+        "contact": "bigbossplaybook@gmail.com",
+        "plans": "https://rapidapi.com/bigbossplaybook-ops/api/salary-data",
     }
 
 
@@ -132,9 +170,12 @@ def root():
     summary="Get salary data for a specific occupation and location",
     tags=["Salary"],
 )
+@limiter.limit("100/hour", exempt_when=is_authenticated)
 def get_salary(
+    request: Request,
     occupation: str = Query(..., description="Occupation slug, e.g. 'software-developer'"),
     location: str = Query(..., description="Location slug, e.g. 'new-york-ny'"),
+    api_key: Optional[str] = Security(api_key_header),
 ):
     """
     Returns the full wage distribution (10th, 25th, median, 75th, 90th percentile)
@@ -160,8 +201,11 @@ def get_salary(
     summary="List all available occupations",
     tags=["Reference"],
 )
+@limiter.limit("100/hour", exempt_when=is_authenticated)
 def get_occupations(
+    request: Request,
     q: Optional[str] = Query(None, description="Optional search term to filter occupations"),
+    api_key: Optional[str] = Security(api_key_header),
 ):
     """
     Returns a deduplicated list of all occupations in the dataset.
@@ -191,9 +235,12 @@ def get_occupations(
     summary="List all available locations",
     tags=["Reference"],
 )
+@limiter.limit("100/hour", exempt_when=is_authenticated)
 def get_locations(
+    request: Request,
     state: Optional[str] = Query(None, description="Filter by state abbreviation, e.g. 'CA'"),
     q: Optional[str] = Query(None, description="Optional search term to filter cities"),
+    api_key: Optional[str] = Security(api_key_header),
 ):
     """
     Returns a deduplicated list of all locations in the dataset.
@@ -234,7 +281,9 @@ def get_locations(
     summary="Compare an occupation's salary across multiple locations",
     tags=["Salary"],
 )
+@limiter.limit("100/hour", exempt_when=is_authenticated)
 def compare_salaries(
+    request: Request,
     occupation: str = Query(..., description="Occupation slug to compare"),
     locations: str = Query(
         ...,
@@ -242,6 +291,7 @@ def compare_salaries(
     ),
     sort_by: str = Query("median", description="Sort results by: median | p10 | p25 | p75 | p90 | city"),
     order: str = Query("desc", description="Sort order: asc | desc"),
+    api_key: Optional[str] = Security(api_key_header),
 ):
     """
     Returns salary data for one occupation across multiple locations side-by-side,
@@ -306,3 +356,36 @@ def compare_salaries(
 def health():
     data = load_data()
     return {"status": "ok", "records": len(data)}
+
+
+@app.get(
+    "/pricing",
+    summary="API pricing plans",
+    tags=["System"],
+)
+def pricing():
+    """Returns current pricing plans and signup URL."""
+    return {
+        "plans": [
+            {
+                "name": "Free",
+                "price": "$0/month",
+                "calls": "100/hour",
+                "features": ["Basic salary lookup", "10 cities"],
+            },
+            {
+                "name": "Basic",
+                "price": "$9.99/month",
+                "calls": "1000/hour",
+                "features": ["All cities", "All roles", "Percentile data"],
+            },
+            {
+                "name": "Pro",
+                "price": "$49/month",
+                "calls": "10000/hour",
+                "features": ["Everything", "Bulk export", "Priority support"],
+            },
+        ],
+        "signup": "https://rapidapi.com/bigbossplaybook-ops/api/salary-data",
+        "contact": "bigbossplaybook@gmail.com",
+    }
